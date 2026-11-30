@@ -1,6 +1,6 @@
 # TESOLLO Dual-Arm GR00T N1.7 학습 파이프라인
 
-**목적:** 새 에피소드 수집 후 `전체 검사 → LeRobot v2.1 변환 → 결과 검증 → RunPod 전송 → Stats 생성 → GR00T N1.7 Fine-tuning` 과정을 반복한다.
+**목적:** 새 에피소드 수집 후 `전체 검사 → LeRobot v2.1 변환 → 결과 검증 → RunPod 전송 → Stats 생성 → GR00T N1.7 Fine-tuning → 로컬 Offline Inference` 과정을 반복한다.
 
 - 입력: Front / Left / Right RGB 3뷰 + 상체 20D + 왼손 DG5F 20D + 오른손 DG5F 20D
 - 출력: 60D Action (상체 20D + 양손 40D)
@@ -276,7 +276,124 @@ rsync -avhP --no-owner --no-group --no-perms \
 
 이는 학습 결과 **전체 폴더의 백업**이다. 실제 추론 모델 로딩에 사용할 체크포인트 디렉터리는 출력 폴더 구조를 보고 별도로 지정한다.
 
-## 9. 매번 체크리스트
+## 9. [로컬 Ubuntu] 학습 완료 모델 Offline Inference 및 결과 시각화
+
+실제 로봇 및 ROS 연결 없이 저장된 LeRobot 데이터셋의 RGB 3뷰, Joint State, 언어 명령을 입력하여 Ground Truth Action과 예측 Action을 비교한다. 아래는 **실행 검증 완료된 v3 모델** 기준이다. 이후 버전은 모델과 데이터셋 경로를 함께 변경한다.
+
+### 9-1. 모델, 데이터셋 및 평가 스크립트 확인
+
+```bash
+cd ~/Isaac-GR00T || exit 1
+DATASET_NAME="tesollo_dual_test_v3"
+MODEL_PATH="checkpoints/tesollo-dual-60d-h32-v3-20k"
+
+ls -lh "$MODEL_PATH"
+ls -lh "demo_data/$DATASET_NAME/meta"
+ls -lh open_loop_eval_upper_body_grid.py
+```
+
+평가 스크립트 `open_loop_eval_upper_body_grid.py`는 `~/Isaac-GR00T/`에 저장한다. 모델 경로에는 `config.json`, 모델 safetensors 및 `processor/` 등이 있어야 한다. v3의 State/Action Key는 `upper_body`, `left_hand`, `right_hand`이다.
+
+### 9-2. 로컬 Stats 생성 (누락된 경우)
+
+RunPod에서 생성한 Stats가 로컬 데이터셋에 없으면 아래 명령어를 실행한다. 모델 재학습이나 가중치 변경은 발생하지 않는다. Modality Config는 해당 모델의 학습 당시 설정과 동일해야 한다.
+
+```bash
+cd ~/Isaac-GR00T || exit 1
+DATASET_NAME="tesollo_dual_test_v3"
+
+if [ ! -f "demo_data/$DATASET_NAME/meta/stats.json" ]; then
+    NO_ALBUMENTATIONS_UPDATE=1 \
+    uv run python -m gr00t.data.stats \
+      --dataset-path "demo_data/$DATASET_NAME" \
+      --embodiment-tag NEW_EMBODIMENT \
+      --modality-config-path examples/TESOLLO/tesollo_dual_config.py
+fi
+ls -lh "demo_data/$DATASET_NAME/meta/stats.json"
+```
+
+### 9-3. Offline Inference 실행 (RTX 5090)
+
+```bash
+cd ~/Isaac-GR00T || exit 1
+
+NO_ALBUMENTATIONS_UPDATE=1 \
+CUDA_VISIBLE_DEVICES=0 \
+uv run python open_loop_eval_upper_body_grid.py \
+  --model-path checkpoints/tesollo-dual-60d-h32-v3-20k \
+  --dataset-path demo_data/tesollo_dual_test_v3 \
+  --embodiment-tag NEW_EMBODIMENT \
+  --traj-ids 0 \
+  --steps 100000 \
+  --execution-horizon 10 \
+  --denoising-steps 4 \
+  --dataset-fps 30 \
+  --save-full-chunks-dir offline_eval/v3_20k_h10
+```
+
+- Prediction Horizon 32: 매 추론마다 `(32, 60)` Action Chunk 전체 저장.
+- Execution Horizon 10: 앞 10 step씩 이어 붙여 비교하고, 다음 추론은 데이터셋의 실제 영상과 State를 사용한다.
+- `--steps 100000`: 실제 에피소드 길이에서 제한된다.
+- 여러 에피소드 평가: `--traj-ids 0 1 2 3 4`.
+- Horizon 비교 시 `--execution-horizon 32` 및 별도 출력 폴더(예: `offline_eval/v3_20k_h32`) 사용.
+- 기존 결과를 보존하려면 별도 출력 폴더를 지정한다.
+
+### 9-4. 결과 확인
+
+```bash
+cd ~/Isaac-GR00T || exit 1
+OUT="offline_eval/v3_20k_h10/traj_0"
+ls -lh "$OUT"
+cat "$OUT/metrics.csv"
+cat "$OUT/joint_metrics.csv"
+cat "$OUT/chunk_summary.csv"
+xdg-open "$OUT"
+```
+
+| 파일 | 내용 |
+|---|---|
+| `full_chunks.npz` | 전체 Action Chunk, GT, State, stitched prediction |
+| `actions_60j.csv` | 프레임별 GT / Prediction / Error |
+| `full_chunk_predictions.csv` | 모든 추론 시점의 32-step 예측 |
+| `metrics.csv` | 전체 및 그룹별 MAE / RMSE / MSE |
+| `joint_metrics.csv` | 관절별 MAE / RMSE |
+| `chunk_summary.csv` | Chunk 내부 변화량, 경계 불연속성 및 중첩 예측 편차 |
+| `upper_body_comparison.png` | 상체 20개 관절, 5행×4열 |
+| `left_hand_comparison.png` | 왼손 20개 관절, 5행×4열 |
+| `right_hand_comparison.png` | 오른손 20개 관절, 5행×4열 |
+
+### 9-5. 기존 추론 결과에서 그래프만 다시 생성
+
+기존 `full_chunks.npz`를 사용하므로 GPU 추론을 다시 실행할 필요가 없다.
+
+```bash
+cd ~/Isaac-GR00T || exit 1
+
+uv run python open_loop_eval_upper_body_grid.py \
+  --replot-npz offline_eval/v3_20k_h10/traj_0/full_chunks.npz
+
+xdg-open offline_eval/v3_20k_h10/traj_0/
+```
+
+세 비교 PNG를 5행×4열, 160 DPI로 다시 저장한다. GT, stitched prediction, 전체 미래 Action Chunk를 표시한다. 같은 이름의 PNG는 덮어쓰지만 기존 CSV/NPZ는 유지한다. 손가락 행은 Thumb → Index → Middle → Ring → Pinky 순서(관절 배열이 손가락별 연속 4개라는 가정)로 표시하므로 실제 모델의 관절 순서와 일치하는지 확인한다.
+
+### 9-6. v3 20k Offline Inference 검증 기록 (2026-11-30)
+
+| 항목 | 결과 |
+|---|---:|
+| Trajectory ID | 0 |
+| 평가 프레임 | 735 |
+| 추론 횟수 | 74 |
+| Full chunks | `(74, 32, 60)` |
+| Stitched predictions | `(735, 60)` |
+| MAE | 0.00622383 rad (약 0.357°) |
+| RMSE | 0.0153836 rad (약 0.881°) |
+| MSE | 0.0002366543 rad² |
+| 마지막 4회 추론 시간 | 약 54~56 ms |
+
+위 수치는 기존 평가 스크립트의 실제 실행 로그이며, 변경된 그래프 레이아웃은 시각화만 수정한다. 단일 에피소드의 Open-loop 평가이므로 실제 로봇 성공률이나 미학습 환경의 일반화 성능을 보장하지 않는다. 추가 검증 시 미학습 에피소드도 별도로 평가한다.
+
+## 10. 매번 체크리스트
 
 - [ ] 원본 에피소드 수집 완료, 미완성 에피소드 제외
 - [ ] `DATASET_NAME`을 새 이름으로 변경
@@ -290,3 +407,6 @@ rsync -avhP --no-owner --no-group --no-perms \
 - [ ] `du -sh /workspace`로 용량 확인
 - [ ] 20k 학습 시작, Step/Loss/W&B 확인
 - [ ] 체크포인트 백업 후 Pod/불필요한 파일 정리
+- [ ] 로컬 모델 및 해당 데이터셋 확인, Stats 누락 시 생성
+- [ ] Offline Inference 실행 및 MAE/RMSE, Chunk 경계 확인
+- [ ] 상체/양손 5행×4열 비교 그래프 확인
